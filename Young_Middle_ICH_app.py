@@ -1,116 +1,174 @@
-# Young_Middle_TBI_app.py
+# Young_Middle_ICH_app.py
 # -*- coding: utf-8 -*-
 
 import os
-import re
 import numpy as np
 import pandas as pd
 import streamlit as st
-import matplotlib.pyplot as plt
-
 import shap
+import streamlit.components.v1 as components
 
-from sklearn.model_selection import train_test_split, StratifiedKFold, RandomizedSearchCV
+from sklearn.model_selection import train_test_split
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
+from sklearn.impute import SimpleImputer
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import roc_auc_score, confusion_matrix, classification_report
 
 
 # =========================
-# Page Setup
+# Page Setup (Minimal, ICH only)
 # =========================
-st.set_page_config(
-    page_title="Young & Middle-aged Brain Injury Predictor",
-    layout="wide",
-    page_icon="🧠"
+st.set_page_config(page_title="Young & Middle-aged ICH Predictor", page_icon="🧠", layout="centered")
+
+# Hide Streamlit default chrome
+st.markdown(
+    """
+    <style>
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {visibility: hidden;}
+    </style>
+    """,
+    unsafe_allow_html=True
 )
 
-st.title("🧠 Young & Middle-aged Brain Injury Outcome Predictor")
-st.caption("RandomForest-based model | Explainable AI (SHAP) | Streamlit Deployment")
+st.markdown("## 🧠 Young & Middle-aged ICH Outcome Predictor")
+st.markdown("<span style='color:gray'>Enter feature values and click <b>Predict</b>.</span>", unsafe_allow_html=True)
 
 
 # =========================
-# Utils
+# Data file in GitHub repo root (NO uploader)
 # =========================
-DEFAULT_DATA_FILE = "Merged_Data.xlsx"
+DATA_FILE = "Merged_Data.xlsx"
 
-PREFERRED_TARGETS = ["Discharge_outcome", "Outcome", "target", "label", "y"]
+# Target column (auto-detect)
+TARGET_CANDIDATES = ["Discharge_outcome", "Outcome", "target", "label", "y"]
 
+# Fixed feature list (your 8 variables)
+FEATURES = [
+    "Tea_intake_freq",
+    "Altered_mental_status",
+    "Hematoma_volume",
+    "Lymphocyte_pct",
+    "Monocyte_pct",
+    "Glucose",
+    "ALP",
+    "CK",
+]
+
+# Display names (English)
+DISPLAY_NAME = {
+    "Tea_intake_freq": "Carbonated beverage intake",
+    "Altered_mental_status": "Altered mental status",
+    "Hematoma_volume": "Hematoma volume",
+    "Lymphocyte_pct": "Lymphocyte (%)",
+    "Monocyte_pct": "Monocyte (%)",
+    "Glucose": "Glucose",
+    "ALP": "ALP",
+    "CK": "CK",
+}
+
+# Category mappings (English)
+# Tea_intake_freq codes: 0/1/2
+TEA_LABELS = {
+    0: "No carbonated drinks",
+    1: "<250 mL/day",
+    2: "≥250 mL/day",
+}
+# Altered_mental_status codes: 0/1
+AMS_LABELS = {
+    0: "No",
+    1: "Yes",
+}
+
+# Page output label (you can rename if needed)
+POSITIVE_EVENT_NAME = "Poor outcome"
+
+
+# =========================
+# Helpers
+# =========================
 def make_ohe_dense():
-    """
-    sklearn >=1.2: OneHotEncoder(sparse_output=False)
-    sklearn < 1.2: OneHotEncoder(sparse=False)
-    """
     try:
         return OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False)
     except TypeError:
         return OneHotEncoder(drop="first", handle_unknown="ignore", sparse=False)
 
-def is_numeric_series(s: pd.Series) -> bool:
-    return pd.api.types.is_numeric_dtype(s)
-
-def safe_read_excel(uploaded_or_path):
-    try:
-        if hasattr(uploaded_or_path, "read"):
-            return pd.read_excel(uploaded_or_path)
-        return pd.read_excel(uploaded_or_path)
-    except Exception as e:
-        st.error(f"Failed to read Excel: {e}")
-        st.stop()
-
-def guess_target_col(df: pd.DataFrame) -> str | None:
-    cols_lower = {c.lower(): c for c in df.columns}
-    for t in PREFERRED_TARGETS:
-        if t.lower() in cols_lower:
-            return cols_lower[t.lower()]
-    # 兜底：如果只有一个二分类列也可提示
+def guess_target(df: pd.DataFrame):
+    lower = {c.lower(): c for c in df.columns}
+    for t in TARGET_CANDIDATES:
+        if t.lower() in lower:
+            return lower[t.lower()]
+    # fallback: strict 0/1
     for c in df.columns:
-        if df[c].dropna().nunique() == 2 and df[c].dropna().isin([0, 1]).all():
+        s = pd.to_numeric(df[c], errors="coerce")
+        if s.dropna().isin([0, 1]).all() and s.nunique(dropna=True) == 2:
             return c
     return None
 
 def coerce_binary_target(y: pd.Series) -> pd.Series:
-    # 允许 0/1 或 True/False 或 "0"/"1"
-    if y.dtype == bool:
-        return y.astype(int)
-
-    # 尝试转数值
     y2 = pd.to_numeric(y, errors="coerce")
-    # 如果转后是0/1
     if y2.dropna().isin([0, 1]).all():
         return y2.astype(int)
-
-    # 如果是两类字符串：映射为0/1
     uniq = list(pd.Series(y).dropna().unique())
     if len(uniq) == 2:
         mapping = {uniq[0]: 0, uniq[1]: 1}
         return pd.Series(y).map(mapping).astype(int)
+    raise ValueError("Target must be binary (0/1 or two categories).")
 
-    raise ValueError("Target column must be binary (0/1 or two categories).")
+def normalize_categorical_codes(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Convert Tea_intake_freq and Altered_mental_status into English labels
+    so UI + model share the same readable categories.
+    """
+    out = df.copy()
 
-def build_preprocessor(X: pd.DataFrame):
-    cat_cols = [c for c in X.columns if not is_numeric_series(X[c])]
-    num_cols = [c for c in X.columns if is_numeric_series(X[c])]
+    # Tea_intake_freq: 0/1/2 -> English labels
+    if "Tea_intake_freq" in out.columns:
+        s = out["Tea_intake_freq"]
 
-    pre = ColumnTransformer(
-        transformers=[
-            ("cat", make_ohe_dense(), cat_cols),
-            ("num", "passthrough", num_cols),
-        ],
-        remainder="drop"
-    )
-    return pre, cat_cols, num_cols
+        def map_tea(v):
+            if pd.isna(v):
+                return np.nan
+            # already label
+            if str(v) in TEA_LABELS.values():
+                return str(v)
+            vv = pd.to_numeric(v, errors="coerce")
+            if pd.notna(vv):
+                vv = int(vv)
+                return TEA_LABELS.get(vv, str(v))
+            return str(v)
 
-def get_feature_names_from_ct(ct: ColumnTransformer):
+        out["Tea_intake_freq"] = s.apply(map_tea).astype("category")
+
+    # Altered_mental_status: 0/1 -> Yes/No
+    if "Altered_mental_status" in out.columns:
+        s = out["Altered_mental_status"]
+
+        def map_ams(v):
+            if pd.isna(v):
+                return np.nan
+            if str(v) in AMS_LABELS.values():
+                return str(v)
+            vv = pd.to_numeric(v, errors="coerce")
+            if pd.notna(vv):
+                vv = int(vv)
+                return AMS_LABELS.get(vv, str(v))
+            return str(v)
+
+        out["Altered_mental_status"] = s.apply(map_ams).astype("category")
+
+    return out
+
+def get_ct_feature_names(ct: ColumnTransformer):
     try:
         return np.array(ct.get_feature_names_out(), dtype=object)
     except Exception:
-        # fallback
+        # fallback for older sklearn
         names = []
         for name, trans, cols in ct.transformers_:
-            if name == "remainder" and trans == "drop":
+            if trans == "drop":
                 continue
             if trans == "passthrough":
                 names.extend([f"{name}__{c}" for c in cols])
@@ -125,281 +183,193 @@ def get_feature_names_from_ct(ct: ColumnTransformer):
                             names.append(f"{name}__{c}_{cat}")
         return np.array(names, dtype=object)
 
-def pretty_confusion(cm):
-    return pd.DataFrame(
-        cm,
-        index=["True 0", "True 1"],
-        columns=["Pred 0", "Pred 1"]
-    )
-
-def shap_waterfall_compat(explanation, max_display=10):
+def aggregate_shap_to_original(shap_encoded, enc_names, original_cols, cat_cols, num_cols):
     """
-    兼容不同 shap 版本：优先 shap.plots.waterfall；否则 shap.waterfall_plot
+    Aggregate one-hot SHAP back to original 8 features (clean force plot).
     """
-    fig = plt.figure(figsize=(10, 7))
+    name2idx = {str(n): i for i, n in enumerate(enc_names)}
+    agg_vals, agg_names = [], []
+
+    for col in original_cols:
+        if col in cat_cols:
+            prefix = f"cat__{col}_"
+            hits = [n for n in enc_names if str(n).startswith(prefix)]
+            if not hits:
+                agg_vals.append(0.0)
+            else:
+                agg_vals.append(float(np.sum([shap_encoded[name2idx[str(h)]] for h in hits])))
+            agg_names.append(col)
+        else:
+            key = f"num__{col}"
+            if key in name2idx:
+                agg_vals.append(float(shap_encoded[name2idx[key]]))
+            else:
+                # fallback
+                hits = [n for n in enc_names if str(n).endswith(f"__{col}")]
+                agg_vals.append(float(shap_encoded[name2idx[str(hits[0])]]) if hits else 0.0)
+            agg_names.append(col)
+
+    return np.array(agg_vals, dtype=float), agg_names
+
+def render_force_plot(base_value, shap_values, feature_values, feature_names, height=180):
     try:
-        shap.plots.waterfall(explanation, max_display=max_display, show=False)
+        force = shap.force_plot(
+            base_value,
+            shap_values,
+            feature_values,
+            feature_names=feature_names,
+            matplotlib=False
+        )
+        js = shap.getjs()
+        try:
+            body = force.html()
+        except Exception:
+            body = str(force)
+        html = f"<head>{js}</head><body>{body}</body>"
+        components.html(html, height=height, scrolling=True)
     except Exception:
-        shap.waterfall_plot(explanation, max_display=max_display, show=False)
-    plt.tight_layout()
-    return fig
-
-def shap_bar_compat(explanation):
-    fig = plt.figure(figsize=(10, 4))
-    try:
-        shap.plots.bar(explanation, show=False)
-    except Exception:
-        # 旧版：bar plot没有 plots 接口时，退化为 summary_plot bar
-        shap.summary_plot(explanation.values.reshape(1, -1), features=explanation.data.reshape(1, -1),
-                          feature_names=explanation.feature_names, plot_type="bar", show=False)
-    plt.tight_layout()
-    return fig
+        st.info("SHAP plot is not available in this environment.")
 
 
 # =========================
-# Sidebar: Data & Settings
-# =========================
-with st.sidebar:
-    st.header("📁 Data Source")
-    uploaded = st.file_uploader("Upload Excel (optional)", type=["xlsx"])
-    st.caption(f"Default file in repo root: `{DEFAULT_DATA_FILE}`")
-
-    st.divider()
-    st.header("⚙️ Model Settings")
-    auto_tune = st.checkbox("Quick hyper-parameter search (RandomizedSearchCV)", value=False)
-    n_iter = st.slider("Search iterations", 10, 60, 30, disabled=not auto_tune)
-    test_size = st.slider("Validation split ratio", 0.1, 0.4, 0.2, 0.05)
-    seed = st.number_input("Random seed", min_value=0, value=42, step=1)
-
-    st.divider()
-    st.header("🎯 Decision Threshold")
-    threshold = st.slider("Classify as 1 if P(1) ≥ threshold", 0.05, 0.95, 0.50, 0.01)
-
-
-# =========================
-# Load Data
-# =========================
-@st.cache_data(show_spinner=False)
-def load_df(uploaded_file, default_path):
-    if uploaded_file is not None:
-        df0 = safe_read_excel(uploaded_file)
-        source = "Uploaded file"
-    else:
-        if not os.path.exists(default_path):
-            st.error(f"Cannot find `{default_path}` in repo. Please upload `Merged_Data.xlsx` in sidebar.")
-            st.stop()
-        df0 = safe_read_excel(default_path)
-        source = f"Repo file: {default_path}"
-    return df0, source
-
-df, data_source = load_df(uploaded, DEFAULT_DATA_FILE)
-
-st.success(f"✅ Data loaded ({data_source})")
-st.write("Preview:")
-st.dataframe(df.head(10), use_container_width=True)
-
-if df.shape[0] < 30:
-    st.warning("Dataset looks small. Model performance may be unstable.")
-
-# Target selection
-guess = guess_target_col(df)
-target_col = st.selectbox(
-    "Select target column (binary)",
-    options=list(df.columns),
-    index=(list(df.columns).index(guess) if guess in df.columns else 0)
-)
-
-try:
-    y_all = coerce_binary_target(df[target_col])
-except Exception as e:
-    st.error(f"Target column error: {e}")
-    st.stop()
-
-X_all = df.drop(columns=[target_col]).copy()
-
-# Basic cleaning: keep only non-empty columns
-drop_cols = [c for c in X_all.columns if X_all[c].isna().all()]
-if drop_cols:
-    st.info(f"Dropped all-NA columns: {drop_cols}")
-    X_all = X_all.drop(columns=drop_cols)
-
-# Optional: remove obvious ID columns (heuristic)
-id_like = [c for c in X_all.columns if re.search(r"(id|住院号|patient|case)", c, re.IGNORECASE)]
-with st.expander("🧹 Optional: Drop ID-like columns"):
-    st.write("Auto-detected possible ID columns:", id_like if id_like else "None")
-    drop_id_cols = st.multiselect("Select columns to drop", options=list(X_all.columns), default=[])
-    if drop_id_cols:
-        X_all = X_all.drop(columns=drop_id_cols)
-
-
-# =========================
-# Train model (cached)
+# Load + Train (cached)
 # =========================
 @st.cache_resource(show_spinner=False)
-def train_model(X, y, auto_tune_flag, n_iter_search, test_size_ratio, random_seed):
-    pre, cat_cols, num_cols = build_preprocessor(X)
+def load_and_train():
+    if not os.path.exists(DATA_FILE):
+        st.error("Merged_Data.xlsx was not found in the GitHub repo root.")
+        st.stop()
 
-    rf = RandomForestClassifier(
-        random_state=random_seed,
+    df0 = pd.read_excel(DATA_FILE)
+    if df0.empty:
+        st.error("Merged_Data.xlsx is empty.")
+        st.stop()
+
+    # target
+    tgt = guess_target(df0)
+    if tgt is None:
+        st.error("Target column not found. Please name it Discharge_outcome (0/1).")
+        st.stop()
+
+    # required features
+    missing = [c for c in FEATURES if c not in df0.columns]
+    if missing:
+        st.error(f"Missing required feature columns: {missing}")
+        st.stop()
+
+    df1 = df0[[tgt] + FEATURES].copy()
+
+    # normalize categorical codes to English labels
+    df1 = normalize_categorical_codes(df1)
+
+    y = coerce_binary_target(df1[tgt])
+    X = df1[FEATURES].copy()
+
+    # Explicit cat/num
+    cat_cols = ["Tea_intake_freq", "Altered_mental_status"]
+    num_cols = [c for c in FEATURES if c not in cat_cols]
+
+    cat_pipe = Pipeline([
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("ohe", make_ohe_dense())
+    ])
+    num_pipe = Pipeline([
+        ("imputer", SimpleImputer(strategy="median"))
+    ])
+
+    pre = ColumnTransformer([
+        ("cat", cat_pipe, cat_cols),
+        ("num", num_pipe, num_cols),
+    ], remainder="drop")
+
+    # RF params chosen to match your earlier best run
+    clf = RandomForestClassifier(
+        n_estimators=200,
+        max_depth=30,
+        max_features="log2",
+        min_samples_split=2,
+        min_samples_leaf=1,
+        bootstrap=False,
+        random_state=42,
         n_jobs=-1,
-        class_weight="balanced"  # 二分类常用，样本不均衡更稳
+        class_weight="balanced"
     )
 
     pipe = Pipeline([
         ("preprocessor", pre),
-        ("classifier", rf)
+        ("classifier", clf)
     ])
 
-    X_tr, X_va, y_tr, y_va = train_test_split(
-        X, y, test_size=test_size_ratio, random_state=random_seed, stratify=y
-    )
+    X_tr, X_va, y_tr, y_va = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+    pipe.fit(X_tr, y_tr)
 
-    best_pipe = pipe
-    best_params = {}
+    return pipe, X_tr, X_va, cat_cols, num_cols
 
-    if auto_tune_flag:
-        param_dist = {
-            "classifier__n_estimators": [100, 200, 300, 400, 500],
-            "classifier__max_depth": [None, 10, 20, 30],
-            "classifier__min_samples_split": [2, 5, 10],
-            "classifier__min_samples_leaf": [1, 2, 4],
-            "classifier__max_features": ["sqrt", "log2", None],
-            "classifier__bootstrap": [True, False],
-        }
-        cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=random_seed)
-        rs = RandomizedSearchCV(
-            estimator=pipe,
-            param_distributions=param_dist,
-            n_iter=n_iter_search,
-            cv=cv,
-            scoring="roc_auc",
-            n_jobs=-1,
-            random_state=random_seed,
-            verbose=0
-        )
-        rs.fit(X_tr, y_tr)
-        best_pipe = rs.best_estimator_
-        best_params = rs.best_params_
-    else:
-        best_pipe.fit(X_tr, y_tr)
-
-    # Validation metrics
-    proba_va = best_pipe.predict_proba(X_va)[:, 1]
-    auc_va = roc_auc_score(y_va, proba_va)
-
-    return best_pipe, best_params, (X_tr, X_va, y_tr, y_va), (cat_cols, num_cols), auc_va
-
-
-with st.spinner("Training model..."):
-    model, best_params, splits, col_groups, auc_val = train_model(
-        X_all, y_all,
-        auto_tune, int(n_iter),
-        float(test_size),
-        int(seed)
-    )
-
-X_tr, X_va, y_tr, y_va = splits
-cat_cols, num_cols = col_groups
-
-st.subheader("📌 Model Summary")
-c1, c2, c3 = st.columns(3)
-with c1:
-    st.metric("Validation AUC", f"{auc_val:.4f}")
-with c2:
-    st.metric("Train size", f"{X_tr.shape[0]}")
-with c3:
-    st.metric("Val size", f"{X_va.shape[0]}")
-
-if best_params:
-    with st.expander("Best hyper-parameters"):
-        st.json(best_params)
+model, X_tr, X_va, cat_cols, num_cols = load_and_train()
 
 
 # =========================
-# Predictor UI
+# Input UI (English only)
 # =========================
-st.divider()
-st.header("🧪 Individual Prediction")
+st.markdown("### Inputs")
 
-with st.sidebar:
-    st.subheader("🧾 Patient Inputs")
+# numeric defaults: medians from training split
+medians = {}
+for c in num_cols:
+    medians[c] = float(np.nanmedian(pd.to_numeric(X_tr[c], errors="coerce")))
 
-# Build input widgets dynamically
-user_input = {}
-with st.sidebar:
-    for col in X_all.columns:
-        s = X_all[col]
-        if col in cat_cols:
-            # categories from whole dataset
-            cats = list(pd.Series(s).dropna().astype(str).unique())
-            cats = sorted(cats) if len(cats) <= 50 else cats[:50]
-            default = cats[0] if cats else ""
-            user_input[col] = st.selectbox(f"{col}", options=cats, index=0)
-        else:
-            # numeric: use robust range (p1 ~ p99) for better UX
-            s_num = pd.to_numeric(s, errors="coerce")
-            p1 = float(np.nanpercentile(s_num, 1)) if np.isfinite(np.nanpercentile(s_num, 1)) else 0.0
-            p99 = float(np.nanpercentile(s_num, 99)) if np.isfinite(np.nanpercentile(s_num, 99)) else 1.0
-            median = float(np.nanmedian(s_num)) if np.isfinite(np.nanmedian(s_num)) else 0.0
+with st.form("predict_form"):
+    tea_option = st.selectbox(DISPLAY_NAME["Tea_intake_freq"], list(TEA_LABELS.values()), index=0)
+    ams_option = st.radio(DISPLAY_NAME["Altered_mental_status"], list(AMS_LABELS.values()), horizontal=True)
 
-            # if range is tiny, use number_input
-            if abs(p99 - p1) < 1e-6:
-                user_input[col] = st.number_input(col, value=median)
-            else:
-                # slider for nicer interaction
-                user_input[col] = st.slider(col, min_value=p1, max_value=p99, value=median)
+    inputs_num = {}
+    for c in num_cols:
+        inputs_num[c] = st.number_input(DISPLAY_NAME.get(c, c), value=medians.get(c, 0.0))
 
-input_df = pd.DataFrame([user_input])
+    submitted = st.form_submit_button("Predict")
 
-# Ensure categorical columns as string for OHE consistency
-for c in cat_cols:
-    input_df[c] = input_df[c].astype(str)
+if not submitted:
+    st.stop()
 
-pred_proba = float(model.predict_proba(input_df)[:, 1][0])
-pred_label = int(pred_proba >= threshold)
-
-# Results
-r1, r2, r3 = st.columns([1, 1, 2])
-with r1:
-    st.metric("Predicted P(Outcome=1)", f"{pred_proba:.3f}")
-with r2:
-    st.metric("Predicted Class", f"{pred_label}")
-with r3:
-    st.progress(min(max(pred_proba, 0.0), 1.0))
-    st.caption(f"Decision threshold = {threshold:.2f}")
-
-# Optional: show validation confusion under current threshold
-with st.expander("📊 Validation performance under current threshold"):
-    proba_va = model.predict_proba(X_va)[:, 1]
-    pred_va = (proba_va >= threshold).astype(int)
-    cm = confusion_matrix(y_va, pred_va)
-    st.dataframe(pretty_confusion(cm), use_container_width=True)
-    st.text(classification_report(y_va, pred_va, digits=3))
-
+# build input row
+input_row = {
+    "Tea_intake_freq": tea_option,
+    "Altered_mental_status": ams_option,
+}
+input_row.update(inputs_num)
+input_df = pd.DataFrame([input_row])
 
 # =========================
-# SHAP Explanation
+# Prediction output (minimal)
 # =========================
-st.divider()
-st.header("🧠 Explainable AI (SHAP)")
+proba1 = float(model.predict_proba(input_df)[:, 1][0])
 
-# Prepare transformed matrices for SHAP
+st.markdown("---")
+st.markdown(
+    f"<div style='font-size:26px; font-style:italic;'>"
+    f"Based on feature values, predicted possibility of <b>{POSITIVE_EVENT_NAME}</b> is "
+    f"<b>{proba1*100:.2f}%</b>"
+    f"</div>",
+    unsafe_allow_html=True
+)
+
+# =========================
+# SHAP force plot (aggregated to original 8 vars)
+# =========================
 pre = model.named_steps["preprocessor"]
 clf = model.named_steps["classifier"]
 
-X_tr_trans = pre.transform(X_tr)
-X_va_trans = pre.transform(X_va)
-x_one_trans = pre.transform(input_df)
+Xtr_t = pre.transform(X_tr)
+xin_t = pre.transform(input_df)
+enc_names = get_ct_feature_names(pre)
 
-encoded_names = get_feature_names_from_ct(pre)
+# background sample for interventional
+rng = np.random.RandomState(42)
+bg_n = min(200, Xtr_t.shape[0])
+bg_idx = rng.choice(Xtr_t.shape[0], size=bg_n, replace=False)
+X_bg = Xtr_t[bg_idx]
 
-# Choose background for interventional
-rng = np.random.RandomState(int(seed))
-bg_n = min(200, X_tr_trans.shape[0])
-bg_idx = rng.choice(X_tr_trans.shape[0], size=bg_n, replace=False)
-X_bg = X_tr_trans[bg_idx]
-
-use_prob = True
+# TreeExplainer: probability if available, else raw (silent fallback)
 try:
     explainer = shap.TreeExplainer(
         clf,
@@ -408,113 +378,54 @@ try:
         model_output="probability"
     )
 except Exception:
-    use_prob = False
     explainer = shap.TreeExplainer(
         clf,
         data=X_bg,
         feature_perturbation="interventional"
     )
 
-# SHAP values for single sample + expected value
-shap_values = explainer.shap_values(x_one_trans)
+shap_vals = explainer.shap_values(xin_t)
 ev = explainer.expected_value
 
-# Binary: list[2] or (n,p,2)
-if isinstance(shap_values, list):
-    sv1 = shap_values[1][0]   # class=1
-    sv0 = shap_values[0][0]
+# binary handling
+if isinstance(shap_vals, list):
+    sv1 = shap_vals[1][0]
     base1 = float(ev[1]) if isinstance(ev, (list, tuple, np.ndarray)) else float(ev)
-    base0 = float(ev[0]) if isinstance(ev, (list, tuple, np.ndarray)) else float(ev)
 else:
-    if shap_values.ndim == 3:
-        sv0 = shap_values[0, :, 0]
-        sv1 = shap_values[0, :, 1]
+    if shap_vals.ndim == 3:
+        sv1 = shap_vals[0, :, 1]
+        base1 = float(ev[1]) if isinstance(ev, (list, tuple, np.ndarray)) else float(ev)
     else:
-        sv1 = shap_values[0]
-        sv0 = -sv1
-    base1 = float(ev) if not isinstance(ev, (list, tuple, np.ndarray)) else float(ev[1])
-    base0 = float(ev) if not isinstance(ev, (list, tuple, np.ndarray)) else float(ev[0])
+        sv1 = shap_vals[0]
+        base1 = float(ev)
 
-# Build Explanation for class 1
-exp1 = shap.Explanation(
-    values=np.array(sv1, dtype=float),
-    base_values=float(base1),
-    data=np.array(x_one_trans[0].toarray()[0] if hasattr(x_one_trans[0], "toarray") else np.array(x_one_trans[0]).ravel()),
-    feature_names=[str(x) for x in encoded_names]
+# aggregate back to original 8 vars
+sv1_agg, agg_names = aggregate_shap_to_original(
+    shap_encoded=np.array(sv1, dtype=float),
+    enc_names=enc_names,
+    original_cols=FEATURES,
+    cat_cols=cat_cols,
+    num_cols=num_cols
 )
 
-# Waterfall
-wcol1, wcol2 = st.columns([1, 1])
-with wcol1:
-    st.subheader("Waterfall (class=1)")
-    fig_w = shap_waterfall_compat(exp1, max_display=12)
-    st.pyplot(fig_w, clear_figure=True)
-    st.caption(f"SHAP unit: {'probability' if use_prob else 'raw'}")
+# values shown in plot
+feat_vals = [
+    tea_option,
+    ams_option,
+    input_row["Hematoma_volume"],
+    input_row["Lymphocyte_pct"],
+    input_row["Monocyte_pct"],
+    input_row["Glucose"],
+    input_row["ALP"],
+    input_row["CK"],
+]
 
-# Bar
-with wcol2:
-    st.subheader("Local feature impact (bar)")
-    fig_b = shap_bar_compat(exp1)
-    st.pyplot(fig_b, clear_figure=True)
-
-# Global importance (mean |SHAP| on validation sample)
-st.subheader("Global importance (mean |SHAP| on validation sample)")
-
-# sample val rows for speed
-sample_n = min(500, X_va_trans.shape[0])
-sample_idx = rng.choice(X_va_trans.shape[0], size=sample_n, replace=False)
-X_va_s = X_va_trans[sample_idx]
-
-sv_va = explainer.shap_values(X_va_s)
-if isinstance(sv_va, list):
-    sv_va_1 = sv_va[1]  # class=1
-else:
-    sv_va_1 = sv_va[:, :, 1] if sv_va.ndim == 3 else sv_va
-
-mean_abs = np.abs(sv_va_1).mean(axis=0)
-top_k = min(20, len(mean_abs))
-top_idx = np.argsort(mean_abs)[-top_k:]
-
-fig_g = plt.figure(figsize=(10, 6))
-plt.barh(np.array(encoded_names)[top_idx], mean_abs[top_idx])
-plt.xlabel("Mean |SHAP|")
-plt.title(f"Top {top_k} features")
-plt.tight_layout()
-st.pyplot(fig_g, clear_figure=True)
-
-
-# =========================
-# Data Explorer
-# =========================
-st.divider()
-st.header("🔍 Data Explorer")
-
-tab1, tab2, tab3 = st.tabs(["Missing & Types", "Distributions", "Raw Table"])
-
-with tab1:
-    info_df = pd.DataFrame({
-        "column": df.columns,
-        "dtype": [str(df[c].dtype) for c in df.columns],
-        "missing_rate": [float(df[c].isna().mean()) for c in df.columns],
-        "n_unique": [int(df[c].nunique(dropna=True)) for c in df.columns]
-    })
-    st.dataframe(info_df.sort_values("missing_rate", ascending=False), use_container_width=True)
-
-with tab2:
-    st.write("Choose a column to visualize:")
-    col = st.selectbox("Column", options=list(X_all.columns))
-    s = X_all[col]
-    if is_numeric_series(s):
-        s_num = pd.to_numeric(s, errors="coerce")
-        fig = plt.figure(figsize=(8, 4))
-        plt.hist(s_num.dropna(), bins=30)
-        plt.title(f"Histogram: {col}")
-        plt.tight_layout()
-        st.pyplot(fig, clear_figure=True)
-    else:
-        vc = s.astype(str).value_counts().head(30).reset_index()
-        vc.columns = [col, "count"]
-        st.bar_chart(vc, x=col, y="count")
-
-with tab3:
-    st.dataframe(df, use_container_width=True)
+# plot
+height = int(130 + 16 * len(agg_names))
+render_force_plot(
+    base1,
+    sv1_agg,
+    feat_vals,
+    [DISPLAY_NAME.get(n, n) for n in agg_names],
+    height=height
+)
